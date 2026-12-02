@@ -34,11 +34,21 @@ export async function apiFetch<T = any>(path: string, options: RequestInit = {})
   });
 
   const text = await res.text();
+  const trimmed = text.trim();
   let json: any = {};
-  if (text) {
+  if (trimmed) {
     try {
-      json = JSON.parse(text);
+      json = JSON.parse(trimmed);
     } catch {
+      if (trimmed.startsWith('<')) {
+        const err = new Error(
+          res.ok
+            ? `Resposta inválida do servidor em ${path} (HTML recebido em vez de JSON).`
+            : `Erro HTTP ${res.status} ao contactar ${path}.`
+        );
+        (err as any).status = res.ok ? 404 : res.status;
+        throw err;
+      }
       json = { error: text };
     }
   }

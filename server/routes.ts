@@ -134,17 +134,48 @@ function hydrateInspection(row: any): InspectionRecord {
 // 1. AUTH & BOOTSTRAP
 // ---------------------------------------------------------------------------
 
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(key: string, maxAttempts: number, windowMs: number): boolean {
+  const now = Date.now();
+  if (rateBuckets.size > 2000) {
+    for (const [k, v] of rateBuckets.entries()) {
+      if (v.resetAt <= now) rateBuckets.delete(k);
+    }
+  }
+  const entry = rateBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
+    return true;
+  }
+  if (entry.count >= maxAttempts) {
+    return false;
+  }
+  entry.count += 1;
+  return true;
+}
+
+function hasInitialAdmin(): boolean {
+  const row = db.prepare(`SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'`).get() as { cnt: number };
+  return (row?.cnt ?? 0) > 0;
+}
+
 apiRouter.get('/auth/status', (_req, res) => {
-  const adminCount = db.prepare(`SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'`).get() as { cnt: number };
-  res.json({
-    needsSetup: (adminCount?.cnt ?? 0) === 0,
-  });
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+  try {
+    res.json({
+      needsSetup: !hasInitialAdmin(),
+    });
+  } catch (err) {
+    console.error('Failed to query auth status:', err);
+    res.status(500).json({ error: 'Falha ao consultar o estado da base de dados.' });
+  }
 });
 
 apiRouter.post('/auth/bootstrap-admin', (req, res) => {
-  const adminCount = db.prepare(`SELECT COUNT(*) as cnt FROM users WHERE role = 'admin'`).get() as { cnt: number };
-  if ((adminCount?.cnt ?? 0) > 0) {
-    res.status(409).json({ error: 'O administrador inicial já foi configurado.' });
+  const ip = req.ip || 'unknown';
+  if (!checkRateLimit(`bootstrap:${ip}`, 15, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Demasiadas tentativas. Aguarde alguns minutos.' });
     return;
   }
 
@@ -168,41 +199,74 @@ apiRouter.post('/auth/bootstrap-admin', (req, res) => {
   const passwordHash = hashPassword(password);
   const perms = getDefaultPermissionsForRole('admin');
 
-  db.prepare(`
-    INSERT INTO users (id, full_name, email, password_hash, role, job_title, department, phone, status, permissions_json, created_at, updated_at)
-    VALUES (?, ?, ?, ?, 'admin', ?, ?, ?, 'active', ?, ?, ?)
-  `).run(
-    id,
-    fullName.trim(),
-    normalizedEmail,
-    passwordHash,
-    'Administrador Geral',
-    typeof department === 'string' && department.trim() ? department.trim() : 'Direcção Técnica',
-    typeof phone === 'string' ? phone.trim() : '',
-    JSON.stringify(perms),
-    now,
-    now
-  );
+  const bootstrapTx = db.transaction(() => {
+    if (hasInitialAdmin()) {
+      return { status: 'already_configured' as const };
+    }
+    const duplicate = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
+    if (duplicate) {
+      return { status: 'duplicate_email' as const };
+    }
 
-  writeAuditLog({
-    userId: id,
-    userName: fullName.trim(),
-    action: 'BOOTSTRAP_ADMIN',
-    entityType: 'user',
-    entityId: id,
-    details: 'Configuração inicial da conta de Administrador Geral.',
+    db.prepare(`
+      INSERT INTO users (id, full_name, email, password_hash, role, job_title, department, phone, status, permissions_json, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'admin', ?, ?, ?, 'active', ?, ?, ?)
+    `).run(
+      id,
+      fullName.trim(),
+      normalizedEmail,
+      passwordHash,
+      'Administrador Geral',
+      typeof department === 'string' && department.trim() ? department.trim() : 'Direcção Técnica',
+      typeof phone === 'string' ? phone.trim() : '',
+      JSON.stringify(perms),
+      now,
+      now
+    );
+
+    writeAuditLog({
+      userId: id,
+      userName: fullName.trim(),
+      action: 'BOOTSTRAP_ADMIN',
+      entityType: 'user',
+      entityId: id,
+      details: 'Configuração inicial da conta de Administrador Geral.',
+    });
+
+    const session = createSession(id);
+    const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+    return { status: 'created' as const, session, userRow };
   });
 
-  const session = createSession(id);
-  const userRow = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
+  const result = bootstrapTx.immediate();
+  if (result.status === 'already_configured') {
+    res.status(409).json({
+      error: 'O administrador inicial já foi configurado. A criação inicial só pode ocorrer uma vez.',
+      code: 'ALREADY_CONFIGURED',
+    });
+    return;
+  }
+  if (result.status === 'duplicate_email') {
+    res.status(409).json({ error: 'Já existe um utilizador com este endereço de e-mail.' });
+    return;
+  }
+
   res.status(201).json({
-    token: session.token,
-    expiresAt: session.expiresAt,
-    user: rowToUserRecord(userRow),
+    token: result.session.token,
+    expiresAt: result.session.expiresAt,
+    user: rowToUserRecord(result.userRow),
   });
 });
 
 apiRouter.post('/auth/login', (req, res) => {
+  if (!hasInitialAdmin()) {
+    res.status(409).json({
+      error: 'Configuração inicial obrigatória: crie primeiro a conta de Administrador Geral.',
+      code: 'SETUP_REQUIRED',
+    });
+    return;
+  }
+
   const { email, password } = req.body ?? {};
   if (!email || !password || typeof email !== 'string' || typeof password !== 'string') {
     res.status(400).json({ error: 'E-mail e palavra-passe são obrigatórios.' });
@@ -210,6 +274,12 @@ apiRouter.post('/auth/login', (req, res) => {
   }
 
   const normalizedEmail = email.trim().toLowerCase();
+  const rateKey = `login:${req.ip || 'unknown'}:${normalizedEmail}`;
+  if (!checkRateLimit(rateKey, 10, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Demasiadas tentativas de início de sessão. Aguarde alguns minutos.' });
+    return;
+  }
+
   const userRow = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail) as any;
 
   if (!userRow || !verifyPassword(password, userRow.password_hash)) {
@@ -227,6 +297,7 @@ apiRouter.post('/auth/login', (req, res) => {
     return;
   }
 
+  rateBuckets.delete(rateKey);
   const session = createSession(userRow.id);
   writeAuditLog({
     userId: userRow.id,
@@ -295,6 +366,19 @@ apiRouter.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
 });
 
 apiRouter.post('/auth/request-reset', (req, res) => {
+  if (!hasInitialAdmin()) {
+    res.status(409).json({
+      error: 'Configuração inicial obrigatória: crie primeiro a conta de Administrador Geral.',
+      code: 'SETUP_REQUIRED',
+    });
+    return;
+  }
+
+  if (!checkRateLimit(`reset:${req.ip || 'unknown'}`, 8, 15 * 60 * 1000)) {
+    res.status(429).json({ error: 'Demasiados pedidos de recuperação. Aguarde alguns minutos.' });
+    return;
+  }
+
   const { email } = req.body ?? {};
   if (typeof email === 'string' && email.includes('@')) {
     const userRow = db.prepare('SELECT id, full_name FROM users WHERE email = ?').get(email.trim().toLowerCase()) as any;
@@ -343,6 +427,11 @@ apiRouter.post('/auth/change-password', requireAuth, (req: AuthenticatedRequest,
     now,
     req.user!.id
   );
+  if (req.sessionTokenHash) {
+    db.prepare('DELETE FROM sessions WHERE user_id = ? AND token_hash != ?').run(req.user!.id, req.sessionTokenHash);
+  } else {
+    db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.user!.id);
+  }
   writeAuditLog({
     userId: req.user!.id,
     userName: req.user!.full_name,
@@ -526,7 +615,7 @@ apiRouter.patch('/users/:id', requireAuth, requirePermission('can_manage_users')
     id
   );
 
-  if (nextStatus !== 'active') {
+  if (nextStatus !== 'active' || (newPassword && typeof newPassword === 'string') || nextRole !== existing.role) {
     db.prepare('DELETE FROM sessions WHERE user_id = ?').run(id);
   }
 

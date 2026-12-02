@@ -3,7 +3,7 @@ import express from 'express';
 import fs from 'fs';
 import http from 'http';
 import path from 'path';
-import { initDatabase } from './server/db.ts';
+import { closeDatabase, initDatabase } from './server/db.ts';
 import { apiRouter } from './server/routes.ts';
 
 async function startServer() {
@@ -46,6 +46,20 @@ async function startServer() {
   httpServer.listen(PORT, '0.0.0.0', () => {
     console.log(`SIVT server running on http://0.0.0.0:${PORT}`);
   });
+
+  const gracefulShutdown = () => {
+    httpServer.close(() => {
+      closeDatabase();
+      process.exit(0);
+    });
+    setTimeout(() => {
+      closeDatabase();
+      process.exit(0);
+    }, 3000).unref();
+  };
+
+  process.once('SIGINT', gracefulShutdown);
+  process.once('SIGTERM', gracefulShutdown);
 }
 
 startServer().catch((err) => {

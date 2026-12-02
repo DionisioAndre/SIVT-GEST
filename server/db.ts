@@ -4,20 +4,30 @@ import path from 'path';
 import crypto from 'crypto';
 import { DEFAULT_PERMISSIONS } from '../src/types/vistoria.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = process.env.DATA_DIR?.trim()
+  ? path.resolve(process.env.DATA_DIR.trim())
+  : path.resolve(process.cwd(), 'data');
 export const UPLOAD_DIR = path.resolve(DATA_DIR, 'uploads');
+const DB_PATH = process.env.SQLITE_DB_PATH?.trim()
+  ? path.resolve(process.env.SQLITE_DB_PATH.trim())
+  : path.resolve(DATA_DIR, 'vistorias.sqlite');
+const DB_PARENT_DIR = path.dirname(DB_PATH);
 
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+if (!fs.existsSync(DB_PARENT_DIR)) {
+  fs.mkdirSync(DB_PARENT_DIR, { recursive: true });
 }
 if (!fs.existsSync(UPLOAD_DIR)) {
   fs.mkdirSync(UPLOAD_DIR, { recursive: true });
 }
 
-const DB_PATH = path.resolve(DATA_DIR, 'vistorias.sqlite');
 export const db = new Database(DB_PATH);
 
 db.pragma('journal_mode = WAL');
+db.pragma('synchronous = NORMAL');
+db.pragma('busy_timeout = 5000');
 db.pragma('foreign_keys = ON');
 
 export function initDatabase() {
@@ -287,4 +297,17 @@ export function notifyAdminsAndSupervisors(params: {
 
 export function getDefaultPermissionsForRole(role: 'admin' | 'tecnico' | 'supervisor') {
   return DEFAULT_PERMISSIONS[role];
+}
+
+export function closeDatabase() {
+  try {
+    db.pragma('wal_checkpoint(TRUNCATE)');
+  } catch {
+    // Ignore checkpoint errors during shutdown
+  }
+  try {
+    db.close();
+  } catch {
+    // Ignore already closed errors
+  }
 }

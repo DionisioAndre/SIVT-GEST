@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from 'react';
-import { ShieldCheck, KeyRound, QrCode, ArrowLeft, CheckCircle2, AlertCircle, WifiOff } from 'lucide-react';
+import { ShieldCheck, KeyRound, QrCode, ArrowLeft, CheckCircle2, AlertCircle, WifiOff, RefreshCw } from 'lucide-react';
 import { BrandMark } from './BrandMark.tsx';
 import { apiFetch, setAuthToken } from '../lib/api.ts';
 import {
@@ -10,7 +10,10 @@ import {
 import { STATUS_LABELS, type UserRecord } from '../types/vistoria.ts';
 
 interface LoginViewProps {
-  needsSetup: boolean;
+  needsSetup: boolean | null;
+  authStatusError?: string | null;
+  checkingStatus?: boolean;
+  onRetryStatus?: () => void;
   initialVerifyCode?: string | null;
   onAuthenticated: (
     user: UserRecord,
@@ -22,9 +25,16 @@ interface LoginViewProps {
   ) => void;
 }
 
-export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: LoginViewProps) {
+export function LoginView({
+  needsSetup,
+  authStatusError,
+  checkingStatus,
+  onRetryStatus,
+  initialVerifyCode,
+  onAuthenticated,
+}: LoginViewProps) {
   const [mode, setMode] = useState<'login' | 'setup' | 'forgot' | 'verify'>(
-    initialVerifyCode ? 'verify' : needsSetup ? 'setup' : 'login'
+    initialVerifyCode ? 'verify' : needsSetup === true ? 'setup' : 'login'
   );
 
   const [email, setEmail] = useState('');
@@ -51,6 +61,15 @@ export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: Lo
       window.removeEventListener('offline', onOff);
     };
   }, []);
+
+  useEffect(() => {
+    if (mode === 'verify') return;
+    if (needsSetup === true) {
+      setMode('setup');
+    } else if (needsSetup === false && mode === 'setup') {
+      setMode('login');
+    }
+  }, [needsSetup, mode]);
 
   const handleLogin = async (e: FormEvent) => {
     e.preventDefault();
@@ -94,6 +113,9 @@ export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: Lo
           });
           return;
         }
+        if (err?.data?.code === 'SETUP_REQUIRED') {
+          onRetryStatus?.();
+        }
         throw err;
       }
     } catch (err: any) {
@@ -120,6 +142,9 @@ export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: Lo
       });
       onAuthenticated(data.user, { offlineMode: false });
     } catch (err: any) {
+      if (err?.data?.code === 'ALREADY_CONFIGURED' || err?.status === 409) {
+        onRetryStatus?.();
+      }
       setError(err.message);
     } finally {
       setLoading(false);
@@ -138,6 +163,9 @@ export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: Lo
       });
       setInfoMessage(res.message);
     } catch (err: any) {
+      if (err?.data?.code === 'SETUP_REQUIRED') {
+        onRetryStatus?.();
+      }
       setError(err.message);
     } finally {
       setLoading(false);
@@ -195,7 +223,7 @@ export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: Lo
                 onClick={() => {
                   setError(null);
                   setInfoMessage(null);
-                  setMode(mode === 'verify' ? (needsSetup ? 'setup' : 'login') : 'verify');
+                  setMode(mode === 'verify' ? (needsSetup === true ? 'setup' : 'login') : 'verify');
                 }}
                 className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-white bg-neutral-900 hover:bg-neutral-800 border border-neutral-700 rounded-md transition-colors"
               >
@@ -239,6 +267,34 @@ export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: Lo
               </div>
             )}
 
+            {mode !== 'verify' && isOnline && needsSetup === null && authStatusError ? (
+              <div className="space-y-4">
+                <div className="inline-flex items-center gap-2 text-xs font-semibold text-red-700">
+                  <AlertCircle className="w-4 h-4" />
+                  Falha na Verificação do Servidor
+                </div>
+                <h2 className="font-display text-xl font-bold text-neutral-950">
+                  Não foi possível confirmar a configuração inicial
+                </h2>
+                <div className="p-4 bg-red-50 border border-red-200 rounded-md text-sm text-red-900 space-y-1.5">
+                  <p className="font-medium">{authStatusError}</p>
+                  <p className="text-xs text-red-700">
+                    Por segurança, o acesso ao sistema permanece bloqueado até o servidor confirmar se já existe um
+                    administrador configurado.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  disabled={checkingStatus}
+                  onClick={() => onRetryStatus?.()}
+                  className="inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-semibold text-white bg-neutral-950 hover:bg-neutral-800 rounded-md transition-colors disabled:opacity-50"
+                >
+                  <RefreshCw className={`w-4 h-4 ${checkingStatus ? 'animate-spin' : ''}`} />
+                  {checkingStatus ? 'A verificar servidor...' : 'Verificar ligação novamente'}
+                </button>
+              </div>
+            ) : (
+              <>
             {mode === 'setup' && (
               <form onSubmit={handleBootstrapAdmin} className="space-y-4">
                 <div>
@@ -493,6 +549,8 @@ export function LoginView({ needsSetup, initialVerifyCode, onAuthenticated }: Lo
                   </div>
                 )}
               </div>
+            )}
+              </>
             )}
           </div>
         </div>

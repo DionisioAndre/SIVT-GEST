@@ -99,7 +99,9 @@ const STATUS_STYLE: Record<InspectionStatus, string> = {
 
 export default function App() {
   const [bootLoading, setBootLoading] = useState(true);
-  const [needsSetup, setNeedsSetup] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState<boolean | null>(null);
+  const [authStatusError, setAuthStatusError] = useState<string | null>(null);
+  const [checkingAuthStatus, setCheckingAuthStatus] = useState(false);
   const [initialVerifyCode] = useState<string | null>(() => {
     const params = new URLSearchParams(window.location.search);
     return params.get('verify');
@@ -148,17 +150,57 @@ export default function App() {
   const [newPwd, setNewPwd] = useState('');
   const [pwdFeedback, setPwdFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
+  const checkServerAuthStatus = useCallback(async () => {
+    setCheckingAuthStatus(true);
+    try {
+      const res = await apiFetch<{ needsSetup?: unknown }>('/api/auth/status', {
+        cache: 'no-store',
+      });
+      if (typeof res?.needsSetup !== 'boolean') {
+        throw Object.assign(
+          new Error('A rota /api/auth/status devolveu uma resposta inválida. Verifique se o servidor API está activo.'),
+          { status: 502 }
+        );
+      }
+      setNeedsSetup(res.needsSetup);
+      setAuthStatusError(null);
+    } catch (err: any) {
+      if (!navigator.onLine) {
+        // Offline-first fallback: allow unlocking locally cached vault only when genuinely offline
+        setNeedsSetup(false);
+        setAuthStatusError(null);
+      } else {
+        setNeedsSetup(null);
+        const status = err?.status;
+        if (status === 404) {
+          setAuthStatusError('Erro 404: A rota /api/auth/status não está disponível neste servidor.');
+        } else if (typeof status === 'number' && status >= 500) {
+          setAuthStatusError(`Erro ${status}: Falha no servidor ou na base de dados ao consultar /api/auth/status.`);
+        } else {
+          setAuthStatusError(err?.message || 'Não foi possível comunicar com /api/auth/status.');
+        }
+      }
+    } finally {
+      setCheckingAuthStatus(false);
+      setBootLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
     initSyncEngine();
     const unsubSync = subscribeSyncState(setSyncSnap);
-    apiFetch<{ needsSetup: boolean }>('/api/auth/status')
-      .then((res) => setNeedsSetup(res.needsSetup))
-      .catch(() => setNeedsSetup(false))
-      .finally(() => setBootLoading(false));
+    void checkServerAuthStatus();
+    const handleBackOnline = () => {
+      if (!getAuthToken()) {
+        void checkServerAuthStatus();
+      }
+    };
+    window.addEventListener('online', handleBackOnline);
     return () => {
       unsubSync();
+      window.removeEventListener('online', handleBackOnline);
     };
-  }, []);
+  }, [checkServerAuthStatus]);
 
   const refreshProfileAndContext = useCallback(async () => {
     if (!currentUser || !navigator.onLine || !getAuthToken()) return;
@@ -360,6 +402,7 @@ export default function App() {
     await refreshQueueSnapshot();
     setCurrentUser(null);
     setSelectedInspection(null);
+    void checkServerAuthStatus();
   };
 
   const handleCreateInspection = async () => {
@@ -542,6 +585,9 @@ export default function App() {
     return (
       <LoginView
         needsSetup={needsSetup}
+        authStatusError={authStatusError}
+        checkingStatus={checkingAuthStatus}
+        onRetryStatus={checkServerAuthStatus}
         initialVerifyCode={initialVerifyCode}
         onAuthenticated={handleAuthenticated}
       />

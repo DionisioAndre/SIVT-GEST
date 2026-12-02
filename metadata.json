@@ -1,8 +1,6 @@
 {
-  "name": "SIVT — GEST",
+  "name": "SIVT — Condomínio Kizomba",
   "description": "Sistema digital de gestão, aprovação, assinatura, carimbo institucional e emissão de Fichas de Vistoria Técnica.",
-  "requestFramePermissions": [
-    "camera"
-  ],
+  "requestFramePermissions": ["camera"],
   "majorCapabilities": []
 }
